@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+.env.*
+.venv/
+venv/
+
+# Local diagnostics can contain user text and never belong in git
+*.log
+*.jsonl
+b2g-events*.jsonl
+b2g-rejected*.jsonl
+b2g-prompts*.jsonl
+reward-state.json
+think-tuning.json
+tuning.json
+*.local
+*.tgz
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
