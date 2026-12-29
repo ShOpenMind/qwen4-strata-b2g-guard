@@ -1,10 +1,9 @@
 """B2G per-generation policy. No raw prompts, reasoning or response text written to disk."""
 import collections, json, re, time
 from pathlib import Path
-
 from b2g_state import state_dir
 
-LOG = state_dir() / 'b2g-events.jsonl'
+LOG=state_dir()/'b2g-events.jsonl'
 HMM=re.compile(r'(?i)\bhmm+\b')
 CHAIN=re.compile(r"(?:\b[A-Za-z]{2,}[\s-]+){112,}[A-Za-z]+")
 HAN=re.compile(r'[\u3400-\u9fff]{4}')
@@ -39,11 +38,18 @@ class Monitor:
     def __init__(self,request,n_input,max_new,limit):
         opts=request.get('chat_template_kwargs')
         effort=request.get('reasoning_effort') or (opts.get('reasoning_effort') if isinstance(opts,dict) else None)
-        level={'low':1024,'minimal':512,'medium':2048}.get(str(effort).lower(),4096)
-        size=1536 if n_input>=98304 else 2048 if n_input>=49152 else 3072 if n_input>=32768 else 4096
+        level={'low':1024,'minimal':512,'medium':2048}.get(str(effort).lower(),6144)
+        # 2026-12-27: the old size caps (1536/2048/3072 on long histories) fired
+        # BEFORE the hardcut's tier budget (up to 3072) and grace, cutting the
+        # thinking off again.  The hardcut now owns the per-tier budget.
+        # 2026-12-29 round 2: the hardcut caps are now 4096 (standard initial)
+        # and 5144 (hard / ceiling) plus a 512-token grace; a server cap of
+        # 4096 (or max_new//2) would wrap before the hardcut gets there.
+        # Raise these self-caps to 6144 and let the hardcut own the budget.
+        size=6144
         self.risk=history_risk(request)
-        self.cap=max(1,min(level,size,768 if self.risk else 4096,limit or 4096,
-                           max(1,max_new//2) if max_new and max_new>0 else 4096))
+        self.cap=max(1,min(level,size,768 if self.risk else 6144,limit or 6144,
+                           max(1,max_new*3//4) if max_new and max_new>0 else 6144))
         # A failed reasoning loop followed by tool results: wrap sooner
         # only for high-risk Chinese prose and optional tool use.
         if self.risk and request.get("tool_choice") in (None,"auto","none") and not any(request.get(k) for k in ("grammar","json_schema","response_format","guided_json","guided_regex")):
@@ -94,7 +100,7 @@ class Monitor:
             diagnostic(event='answer_sampling',id=self.key,
                        **{k:out.get(k) for k in ('temperature','top_p','top_k','min_p','presence_penalty','frequency_penalty','repetition_penalty','penalty_last_n')})
         return out
-    def feed(self,token,piece,count,clean):
+    def feed(self,token,piece,count,clean,budget_only=False):
         if not self.hit:
             self.ids.append(token)
             self.text=(self.text+piece)[-4096:]
@@ -113,8 +119,12 @@ class Monitor:
                         total=len(w)-11
                         if len({tuple(w[j:j+12]) for j in range(total)})<=total*.55:
                             self.hit='ngram'
-        if clean and (self.hit or count>=self.cap):
-            self.reason=self.hit or ('history_cap' if self.risk and self.cap in (384,768) else 'budget')
+        if clean and (count>=self.cap or (self.hit and not budget_only)):
+            # 2026-12-29: when the hardcut writer owns this thought, the server
+            # must not wrap on a detector hit first (it would bypass hardcut's
+            # loop nudge and its answer keeper).  Only the token budget remains
+            # here; hardcut's own loop_mon sees the same stream and nudges.
+            self.reason=(self.hit if not budget_only else None) or ('history_cap' if self.risk and self.cap in (384,768) else 'budget')
             return True
         return False
     def ending(self,tok,end,remain,forced,n):

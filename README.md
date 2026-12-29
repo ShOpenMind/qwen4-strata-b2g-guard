@@ -8,7 +8,7 @@
 
 ## 这是啥、不是啥
 
-- **是**：Python 标准库写的“外挂护栏 + 采样/预算调度器”。挂载点为 Strata Control 0.1.92 的 `serve/server.py`（运行时从原文件读取并在内存里做锚点补丁，不落盘修改原文件）。
+- **是**：Python 标准库写的“外挂护栏 + 采样/预算调度器”。挂载点为 Strata Control 0.1.95 的 `serve/server.py`（运行时从原文件读取并在内存里做锚点补丁，不落盘修改原文件）。
 - **不是**：新模型、LoRA / 微调权重、量化方案、推理引擎，也不是 DSH 插件。
 - 本仓库**不包含**：模型权重、第三方 `server.py` 源码、任何 API Key、个人配置、真实会话或运行日志。
 
@@ -23,6 +23,10 @@
 | 长工具调用循环不交付 | `b2g_loop_guard` 检测历史里过多 assistant/tool-call 标记，直接要求输出最终答复 |
 | 问型号/专名时不查资料、凭印象编造 | `b2g_search_flow` 自动抽取疑问句里的名词/型号；存在 `web_search` 工具时，在消息列表末尾注入“先确认名词再回答”的指令（不修改持久化历史） |
 | 直接作答被思考档的采样参数拖累 | 非思考请求恢复 instruct 模型卡采样；思考与答案阶段分离采样预算 |
+| 思考到点被一刀切断，思考和可见正文都停在半句 | 预算到点先写 `THINK_NOTE` 收束提示，再给最多 512 token 的 grace 让模型自己写 `</think>`；仍不结束才硬关（`end=nudged`）。循环检测同理：先写 `THINK_LOOP_NOTE` 再给 grace |
+| 回答里大段英文混进中文（专名、翻译腔） | `_language_mix`：汉字≥300、拉丁字母×3≥汉字数、且小写英文词≥30 → `lang-mix`，按 cot-leak 重试；重试提示要求全文用通顺的简体中文 |
+| 用户要“3000 字”，回答只有一千来字 | `_requested_chars` 解析最后一条用户消息里的“N 字/词”，把 `target_chars` 对齐到 N；最终答案预算由 `B2G_ANSWER_TOKENS_MAX` 封顶（默认 8192） |
+| “讲讲某作品的历史/设定”被当成纯创作，不查就编 | `_FACTUAL_TOPIC_RE` 命中且带 `web_search` 工具时追加“【事实类问题判定】第一次响应必须只发起 web_search 工具调用”，并收窄“纯创作”豁免 |
 
 ## 目录结构
 
@@ -43,13 +47,14 @@ test_*.py             纯合成数据离线单元测试
 
 ## 环境要求
 
-- **Strata Control 0.1.92**，且 `serve/server.py` 的 SHA-256 必须为：
+- **Strata Control 0.1.95**，且 `serve/server.py` 的 SHA-256 必须为：
   ``
-  808a1bb50dc780a0d8bf00cb9312a61bd0418f8cfc980f863b8bd08dc0f77b4e
+  c6357ef3d91e3a8d1fb7375a4aa45ccb581e951e94d7294e0ad9cb5479e473c8
   ``
   版本不同会直接报错退出，不会带着错位补丁启动。新版本请重新验证锚点后再更新 `start_body.py`。
 - Python 3.11+（在 3.12 上测试），**无第三方运行时依赖**，`pip install` 都不需要。
 - 一份可用的 Strata 文本模型 profile（从 `config/profile.example.json` 复制并填写实际路径、模型名、端口、本地 API Key 等）。
+  建议把 profile 的 `reasoning_budget_tokens` 设为 ≥ 6144：`cn_policy.Monitor` 的 `limit` 就取自它，低于 `THINK_CAP` 会先触发 server 侧的 wrap。
 
 ## 快速开始（PowerShell）
 
@@ -83,10 +88,13 @@ $env:B2G_STATE_DIR = "$env:LOCALAPPDATA\B2G\state"
 | `B2G_STATE_DIR` | 本仓库目录 | 诊断日志与学习状态目录；不存在会自动创建 |
 | `B2G_REWARD_STATE` | `B2G_STATE_DIR/reward-state.json` | 覆盖 bandit 状态文件路径 |
 | `B2G_REWARD_DISABLED` | 未设置 | 设为 `1/true/yes/on` 关闭自适应采样（返回默认 balanced） |
-| `B2G_THINK_CAP` | `1536` | 思考阶段硬上限（tokens），同时受模型 `reasoning_budget_tokens` 约束 |
+| `B2G_THINK_CAP` | `5144` | 思考阶段硬上限（tokens）。按任务档 simple 256–768 / standard & hard 2048–5144 自适应（`budget-tuning.json`，`B2G_BUDGET_ADAPT=0` 关闭），同时受 `B2G_THINK_RATIO` 与 `reasoning_budget_tokens` 约束 |
 | `B2G_MIN_ANSWER` | `768` | 为最终答案预留的最小 token 数 |
 | `B2G_ANSWER_ATTEMPTS` | `3` | 最终答案最多独立生成次数 |
-| `B2G_THINK_RATIO` | `0.22` | 思考上限相对总预算的比例上限 |
+| `B2G_THINK_RATIO` | `0.55` | 思考上限相对 `max_tokens` 的比例上限 |
+| `B2G_ANSWER_TOKENS_MAX` | `8192` | 最终答案单次生成的 token 封顶；`0` 关闭封顶 |
+| `B2G_THINK_GRACE_SHARE` / `B2G_THINK_GRACE_MIN` / `B2G_THINK_GRACE_MAX` | `0.25` / `128` / `512` | 预算或循环到点后的收尾宽限（grace）token 比例 / 下限 / 上限 |
+| `B2G_BUDGET_ADAPT` | `1` | `0` 关闭思考档位预算自适应（`budget-tuning.json`） |
 | `B2G_TARGET_CHARS` | `6000` | 鼓励模型写到的目标正文长度（仅用于提示，不是硬截断） |
 | `B2G_SHORT_ANSWER_CHARS` | `1600` | 判定“短问题”的字符阈值 |
 | `B2G_SHORT_ANSWER_TOKENS` | `2048` | 短问题的答案 token 预算 |
@@ -98,8 +106,8 @@ $env:B2G_STATE_DIR = "$env:LOCALAPPDATA\B2G\state"
 
 1. **启动** `start_body.py` 读取 Strata 原始 `server.py`，校验 SHA-256 与各个文本锚点，把一个包装层插入引擎调用路径。原始 `server.py` 文件不被改动。
 2. **请求预检** 如果消息中存在检索类工具（`web_search` 等，或名称含 search 且不是 file/code/grep/repo 等），`b2g_search_flow.apply` 从最新用户问题抽取名词/型号/专有名词（最多 10 个，纯规则、零模型开销），在消息副本末尾追加“先查名词还是直接答 / 搜索结果已返回后先核对名词”的临时指令；没有搜索工具则完全 off，不改消息。
-3. **思考预算** `cn_policy.Monitor` 根据请求 effort、上下文长度、历史是否已有失控痕迹计算 cap；`b2g_hardcut` 在思考阶段达到上限时强制收尾，不让思考吃掉全部 completion。`cn_body_guard` 仍做风险分析，但历史上会伤害回答的 logit bias/惩罚升级在 B2G 中已停用。
-4. **独立作答** 思考结束后，最终答案用另一段生成预算与干净采样（默认 `temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5`）生成；候选文本由 `b2g_guard` 检查：思维链标记/语气词、中文重复、半截拉丁词/片段、列表或表格残句、Markdown 断裂等。不通过则带修复提示重试；多轮尝试后仍不理想则从候选中取可用片段或输出失败说明。
+3. **思考预算** `b2g_hardcut` 按任务分档（simple 256–768 / standard 与 hard 2048–5144，初始 384 / 4096 / 5144）并结合 `B2G_THINK_RATIO=0.55` 计算思考预算；预算到点先写 `THINK_NOTE` 收束提示再给 grace（25%，128–512 token）让模型自己写 `</think>`，仍不结束才硬关。循环检测同样先写 `THINK_LOOP_NOTE` 再给 grace。`cn_policy.Monitor` 在硬切流程中只按预算水位收口（`budget_only=True`，不做循环 wrap），`cn_body_guard` 的 logit bias/惩罚升级仍停用。
+4. **独立作答** 思考结束后，最终答案用另一段生成预算与干净采样（默认 `temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5`）生成；候选文本由 `b2g_guard` 检查：思维链标记/语气词、中文重复、语言混合（`lang-mix`）、半截拉丁词/片段、列表或表格残句、Markdown 断裂等。不通过则带修复提示重试；`_requested_chars` 会把目标字数对齐到最后一条用户消息的“N 字”，答案预算由 `B2G_ANSWER_TOKENS_MAX` 封顶。多轮尝试后仍不理想则从候选中取可用片段或输出失败说明。
 5. **工具循环防护** `b2g_loop_guard` 在 prompt 历史里已有大量 `<|im_start|>assistant` / `<tool_call>` 标记时，在最后一轮注入“不要再调用工具，直接交付最终答复”的临时系统指令。
 6. **奖励学习（可选）** `b2g_reward` 把每次尝试的接受/重试/拒绝原因转为带符号奖励，在首次尝试与重试语境下分别维护 Thompson Bandit，选择后续的采样/提示配方并持久化到状态文件。禁用环境变量后行为回到固定 `balanced`，不影响主流程。它只观察、不写模型权重。
 7. **收尾** 最终答案追加服务识别的 stop token，避免 Strata 把最终答案当作未完成流而再次调用旧 guard。
@@ -139,10 +147,20 @@ GitHub Actions 在 Ubuntu / Windows × Python 3.11 / 3.12 上运行同一套测�
 
 ## 已知限制
 
-- **强耦合于 Strata Control 0.1.92 私有 `server.py` 的文本结构**。上游改一行代码/参数，SHA 校验就会失败；需要按新代码重新核对 `start_body.py` 的所有锚点并重跑测试。
+- **强耦合于 Strata Control 0.1.95 私有 `server.py` 的文本结构**。上游改一行代码/参数，SHA 校验就会失败；需要按新代码重新核对 `start_body.py` 的所有锚点并重跑测试。
 - B2G 是对解码过程的运行时包装，不是训练/RAG/LoRA；它不能提升模型知识上限，也不能保证生成事实一定正确。关于事实核验请依赖检索源并自行审阅。
 - 词表/重复阈值/残句检测是启发式的，存在误杀（专名、代码标识符、外语混排）和漏检的可能；所有质量判断都应结合你自己的真实任务调参。
 - 本仓库仅包含经验证源码的脱敏副本；不保证与作者本地最新 WIP 完全一致。
+
+## 更新记录
+
+**2026-12-29（相对首次 2026-12-24 发布）**
+
+- 适配 Strata Control **0.1.95**（`server.py` SHA-256 `c6357ef3…`，所有锚点重验）。
+- 思考软着陆：`THINK_NOTE` + grace；循环软着陆：`THINK_LOOP_NOTE` + grace；事件 `hardcut-think-nudge` / `hardcut-nudged-natural` / `hardcut-think-loop-nudge`。
+- 思考预算：`THINK_CAP=5144`，初始 384 / 4096 / 5144，floor 2048（standard/hard）、ceiling 5144；`THINK_RATIO=0.55`；取消“预算受限成功自动降档”，只保留升档。
+- 语言混合闸 `_language_mix`（`lang-mix`）、长度对齐 `_requested_chars`、答案封顶 `B2G_ANSWER_TOKENS_MAX=8192`、`b2g_search_flow` 事实类强制先检索（`_FACTUAL_TOPIC_RE` / `_FACTUAL_LINE`）。
+- 新增 `test_precision_budget.py`、`test_speed_recovery.py` 与 lang-mix 测试样本，共 62 项离线测试。
 
 ## License
 

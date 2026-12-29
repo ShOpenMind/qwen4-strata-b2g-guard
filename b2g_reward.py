@@ -16,7 +16,6 @@ import random
 import threading
 import time
 from pathlib import Path
-
 from b2g_state import state_dir
 
 STATE_VERSION = 1
@@ -25,9 +24,9 @@ RECENT_LIMIT = 100
 ARM_SPECS = {
     "balanced": {"temperature": 0.70, "top_p": 0.80, "presence_penalty": 1.5, "style": "standard", "target_scale": 1.0},
     "steady": {"temperature": 0.60, "top_p": 0.80, "presence_penalty": 1.5, "style": "standard", "target_scale": 1.0},
-    "focused": {"temperature": 0.55, "top_p": 0.80, "presence_penalty": 1.6, "style": "standard", "target_scale": 0.90},
+    "focused": {"temperature": 0.55, "top_p": 0.80, "presence_penalty": 1.6, "style": "standard", "target_scale": 1.0},
     "diverse": {"temperature": 0.78, "top_p": 0.85, "presence_penalty": 1.2, "style": "standard", "target_scale": 1.0},
-    "concise": {"temperature": 0.60, "top_p": 0.80, "presence_penalty": 1.5, "style": "concise", "target_scale": 0.78},
+    "concise": {"temperature": 0.60, "top_p": 0.80, "presence_penalty": 1.5, "style": "concise", "target_scale": 0.92},
     "checklist": {"temperature": 0.55, "top_p": 0.80, "presence_penalty": 1.6, "style": "checklist", "target_scale": 0.90},
     "direct": {"temperature": 0.60, "top_p": 0.80, "presence_penalty": 1.5, "style": "direct", "target_scale": 0.85},
 }
@@ -55,6 +54,8 @@ def category_for(reason):
     if r.startswith("empty"):
         return "empty"
     if r.startswith("cot"):
+        return "cot-leak"
+    if r.startswith("lang-mix"):
         return "cot-leak"
     if r.startswith("fragment-markup"):
         return "format"
@@ -164,7 +165,13 @@ class ContextualBandit:
             pass
 
     def arms_for(self, context):
-        return FIRST_ARMS if context == "first" else RETRY_ARMS
+        if context == "first":
+            return FIRST_ARMS
+        # 内容型失败（泄漏草稿、重复、空答、错误）优先保持完整充实的正常篇幅；
+        # 只有截断/格式类重试才使用精炼、清单、定向等压缩型策略。
+        if context in ("retry:cot-leak", "retry:repeat", "retry:empty", "retry:error", "retry:other"):
+            return FIRST_ARMS
+        return RETRY_ARMS
 
     def _ctx(self, context, create=True):
         ctx = self.state.setdefault("contexts", {}).get(context)

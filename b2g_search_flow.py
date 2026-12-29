@@ -2,6 +2,7 @@
 import json
 import re
 import time
+from pathlib import Path
 from b2g_state import state_dir
 
 EVENTS = state_dir() / "b2g-events.jsonl"
@@ -11,7 +12,9 @@ PRE_DIRECTIVE = (
     "尤其是产品名、型号、代码、缩写、品牌、人名、地名、组织、作品、事件、网络梗、外语词和偏僻术语；即使你自认为认识，也要先查证。"
     "在搜索结果返回之前，不要凭记忆展开长篇推理或给出最终结论；只做确定搜索词所需的最少思考，然后立即发起 web_search 调用。"
     "只做确定搜索词所需的最少思考，通常先查最关键、最可能指代不明的名词（可以一次多个互补查询），不要反复搜索同一内容。"
-    "仅当任务明显不需要外部资料时（例如纯计算、纯逻辑/数学推导、普通代码调试、基于用户已给材料的改写/翻译/总结、纯创作或寒暄），才可以直接处理。"
+    "只有下面这些明显不需要外部资料的任务可以直接处理：纯计算、纯逻辑/数学推导、普通代码调试、基于用户已给材料的改写/翻译/总结、寒暄。"
+    "注意：介绍已有作品、系列、历史、人物、事件、世界观/设定或剧情，是事实类问题，不是纯创作——即使它属于虚构作品，即使你自认为熟悉，也必须先搜索。"
+    "纯创作只指用户让你原创新的虚构内容（写原创故事、诗歌、文案）。"
     "不要提及本流程说明。"
 )
 POST_DIRECTIVE = (
@@ -47,6 +50,15 @@ _SUFFIX_TOPIC_RE = re.compile(r"(?:^|[，。！？；：、,.!?;:\s])([^\s，。
 _EN_ASK_RE = re.compile(r"\b(?:what(?:\s+is|\s+are|'s|’s)?|who(?:\s+is|\s+are|'s|’s)?|where\s+(?:does|do)|define|explain|introduce|tell\s+me\s+about|look\s+up|search(?:\s+for)?)\s+([a-z0-9][A-Za-z0-9_.+\-]{1,29})", re.I)
 
 _LIST_SPLIT_RE = re.compile(r"\s*(?:[、,，/；;]|以及|和|与|及|跟)\s*")
+# 2026-12-29 (item 4): the "纯创作" exemption was read as "fictional universe lore is
+# creation, no search needed" and the 战锤40K history question skipped web_search.
+# Questions about an existing work/history/setting are factual topics; mark them so
+# the model cannot take the creation exemption.
+_FACTUAL_TOPIC_RE = re.compile(r"历史|由来|起源|背景|设定|世界观|剧情|人物|角色|生平|传记|沿革|年表|编年史|时间线|战役|系列|作品|神话|宗教|王朝")
+_FACTUAL_LINE = (
+    "\n【事实类问题判定】本轮问题涉及已有作品/历史/人物/设定/事件，属事实类，不是纯创作。"
+    "第一次响应必须只发起 web_search 工具调用：不得先写正文、不得凭记忆展开长篇推理，也不得用“纯创作”豁免跳过搜索。"
+)
 _LEAD_NOISE_RE = re.compile(r"^(?:(?:请问一下|请问|我想知道|想知道|你知道|能告诉我|告诉我|帮我查查|帮我|麻烦|那么|那|所谓的|究竟|到底|所以|还有|了解一下|解释一下|介绍一下|介绍下|说说|讲讲|查查|查一下|搜索一下|搜一下|搜搜|我想问|问一下|什么是|什么叫|啥是|啥叫|何谓|这|那)\s*)+")
 _TAIL_NOISE_RE = re.compile(r"(?:的)?(?:相关资料|资料|信息|介绍|用法|意思|情况|概念|原理|东西|相关|那些事|吗|呢|吧|啊|呀)$")
 _FUNC_ZH_RE = re.compile(r"(?:怎么|如何|为何|为什么|为啥|是否|能否|可以|应该|需要|要不要|有没有|哪些|哪个|多少|几个|几种|我们|你们|他们|她们|它们|自己|请问|帮我|告诉|知道|觉得|认为|如果|那么|这个|那个|这些|那些|一种|一个|这件事|这东西|这句话)")
@@ -223,7 +235,8 @@ def _terms_block(terms, searched):
     return (prefix + "\n在做出任何实质回答前，先扫一遍问题里的全部名词并逐个判断：哪些是承载事实、可能指代不明或你不完全确定的名词（专名、型号、产品、品牌、缩写、人物、地名、组织、作品、事件、术语、网络梗等）？"
             "候选列表可能漏掉或误提，你必须自己补齐/筛选。对每个这样的名词，第一步先用 web_search 查询确认它到底是什么、是否存在、来自哪里；即使你自认认识也要查证。"
             "第一次响应只发起 web_search 工具调用，不要直接作答或先写长篇推理；结果返回后再回答。"
-            "如果候选只是抽象泛称、误提取，或任务属于纯计算、纯逻辑/数学推导、普通编程实现、对给定材料的翻译/改写/总结、问候闲聊，可不为它搜索；其余情况必须先查名词。")
+            "如果候选只是抽象泛称或误提取，或任务属于纯计算、纯逻辑/数学推导、普通编程实现、对给定材料的翻译/改写/总结、问候闲聊，可不为它搜索；"
+            "但介绍已有作品、历史、设定、人物、事件的问题属于事实类，不得按“纯创作”跳过搜索；其余情况必须先查名词。")
 
 def _has_search_result(messages, user_idx):
     """True when the current user turn already contains a search tool result."""
@@ -256,11 +269,15 @@ def apply(messages, tools):
         if not isinstance(messages, list) or not messages:
             return messages, "off"
         user_idx = -1
+        question_text = ""
         for i in range(len(messages) - 1, -1, -1):
             m = messages[i]
             if isinstance(m, dict) and m.get("role") == "user":
-                user_idx = i
-                break
+                text = clean_question(message_text(m))
+                if text:
+                    user_idx = i
+                    question_text = text
+                    break
         if user_idx < 0:
             return messages, "off"
         terms = []
@@ -270,11 +287,14 @@ def apply(messages, tools):
             _diag(event="search-term-error", error=repr(exc)[:160])
         searched = _has_search_result(messages, user_idx)
         directive = POST_DIRECTIVE if searched else PRE_DIRECTIVE
+        factual = bool(_FACTUAL_TOPIC_RE.search(question_text)) and not searched
+        if factual:
+            directive += _FACTUAL_LINE
         directive += "\n" + _terms_block(terms, searched)
         mode = "post-search" if searched else "pre-search"
         out = list(messages)
         out.append({"role": "system", "content": directive})
-        _diag(event="search-flow", mode=mode, tools=search_tools[:3], messages=len(messages), terms=terms[:8])
+        _diag(event="search-flow", mode=mode, tools=search_tools[:3], messages=len(messages), terms=terms[:8], factual=factual)
         return out, mode
     except Exception as exc:
         try:

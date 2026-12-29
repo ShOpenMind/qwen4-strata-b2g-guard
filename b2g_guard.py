@@ -129,6 +129,73 @@ def _han_dup(text, k):
 def _han_count(text):
     return sum(len(x) for x in _HAN.findall(text or ""))
 
+# --- Repetition precision (2026-12): ignore structural Markdown/table/numeric noise. ---
+_REP_URL = re.compile(r"https?://[^\s)]+|www\.[^\s)]+", re.I)
+_NUMBER_TOKEN = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)*(?:\s*[-~～—–至到/]\s*\d+(?:[.,]\d+)*)*\s*(?:%|％|‰|元/月|元/天|元/小时|元/杯|元/份|元|块|万元|万|美元/月|美元|美金|小时|分钟|秒钟?|天|周|个月|月|年|季度|克|千克|公斤|斤|两|吨|毫升|升|ml|mL|L|g|kg|mg|公里|千米|米|厘米|毫米|km|cm|mm|㎡|平方米|℃|度|次|份|杯|个|只|件|套|台|张|条|项|人|位|家|间|笔|本|页|GB|MB|KB|TB|核|W|V|A|mAh)?", re.I)
+
+
+def _repetition_text(text):
+    """Keep prose/list content, drop table rows and structural repeats."""
+    out = []
+    for raw in _prose_text(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        line = _REP_URL.sub(" ", line)
+        # Markdown tables often repeat product labels, units and price phrases
+        # by construction. They are checked for markup completeness elsewhere.
+        if line.count("|") >= 2:
+            continue
+        if re.fullmatch(r"[\s|:：\-—–=]+", line):
+            continue
+        line = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)
+        line = re.sub(r"^\s*(?:[-*+•·]\s+|\d+[.)、]\s*|[（(]\d+[)）]\s*)", "", line)
+        line = _NUMBER_TOKEN.sub(" ", line)
+        line = re.sub(r"[*_\x60~^>]+", " ", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _repetition_metrics(text):
+    """Repetition judged on non-structural prose; strong evidence is explicit."""
+    rep = _repetition_text(text)
+    norm = _norm(rep)
+    n = len(norm)
+    han_n = _han_count(rep)
+    hd8 = _han_dup(rep, 8) if rep else 0.0
+    d8 = _d8(rep) if rep else 0.0
+    taild8 = _d8(rep[-480:]) if rep else 0.0
+    units = []
+    for part in re.split(r"[。！？!?；;\n]+", rep):
+        u = _norm(part)
+        if len(u) >= 16:
+            units.append(u)
+    counts = Counter(units)
+    total = sum(len(u) for u in units)
+    extra = sum(len(k) * (v - 1) for k, v in counts.items() if v >= 2)
+    unit_max = max(counts.values()) if counts else 0
+    unit_ratio = (extra / total) if total else 0.0
+    grams = Counter(norm[i:i + 24] for i in range(max(0, n - 23)))
+    gram_total = sum(grams.values())
+    gram_extra = sum(c - 1 for c in grams.values() if c >= 2)
+    gram_max = max(grams.values()) if grams else 0
+    gram_ratio = (gram_extra / gram_total) if gram_total else 0.0
+    rep_unit = bool((unit_max >= 3 and extra >= 32) or (unit_max >= 2 and extra >= 48 and unit_ratio >= 0.18))
+    rep_span = bool(gram_max >= 3 and gram_total >= 40 and gram_ratio >= 0.08)
+    tail_profile = False
+    if n >= 350:
+        try:
+            tail_profile = bool(cn_body_guard.profile(rep[-640:], live=True))
+        except Exception:
+            tail_profile = False
+    strong = bool(rep_unit or rep_span or (tail_profile and taild8 >= 0.045))
+    return {"n": n, "han": han_n, "hd8": hd8, "d8": d8, "taild8": taild8, "strong": strong,
+            "rep_unit": rep_unit, "rep_span": rep_span, "tail_profile": tail_profile,
+            "unit_max": unit_max, "unit_ratio": round(unit_ratio, 3), "gram_max": gram_max,
+            "gram_ratio": round(gram_ratio, 3)}
+
 
 
 _EN_STOP = re.compile(r"(?i)\b(?:the|a|an|and|or|of|to|in|on|for|with|is|are|was|were|be|been|being|this|that|these|those|it|its|we|i|you|they|he|she|not|but|if|then|so|as|from|by|at|should|would|could|need|needs|will|can|do|does|did|have|has|had|about|into|than|which|who|what|how|why|when|where)\b")
@@ -136,13 +203,47 @@ _MATH_BLOCK = re.compile(r"\$\$.*?\$\$|\$[^$\n]{1,400}\$|\\\(.*?\\\)|\\\[.*?\\\]
 
 
 def _latin_is_cotleak(prose):
-    """True only for English prose-like drift, not technical terms or LaTeX."""
+    """True only for English prose-like drift, not technical terms or LaTeX.
+
+    Names and titles quoted inside a Chinese answer ("Age of Gold", "The
+    Emperor", "there is only war") add a few stopwords without any reasoning
+    leak: the Warhammer rejects measured 8-9 of 50-96 Latin words (8-18%).
+    Real English prose drift is dense in function words (the LEAK sample is
+    28/42 = 67%), so require a stopword *share* as well as a raw count.
+    """
     s = _MATH_BLOCK.sub(" ", prose or "")
     words = re.findall(r"[A-Za-z]{3,}", s)
     if len(words) < 25:
         return False, len(words), 0
     stops = _EN_STOP.findall(s)
-    return len(stops) >= 8, len(words), len(stops)
+    dense = len(stops) >= 8 and len(stops) * 100 >= len(words) * 25
+    return dense, len(words), len(stops)
+
+
+_LOWER_EN_WORD = re.compile(r"(?<![A-Za-z])[a-z]{3,}(?![A-Za-z])")
+
+
+def _language_mix(prose):
+    """Chinese answer drifting into word-by-word English prose (2026-12-29).
+
+    Warhammer 2b936c61f6b5: after the cot-leak stopword test was relaxed for
+    proper nouns, the answer substituted everyday English for Chinese
+    predicates ("immortal being——the Emperor", "fought 数万年").  Proper names
+    stay capitalised and few; this drift leaves lowercase English words inside
+    a mostly-Chinese text.  Two later probes drifted more mildly and slipped
+    past narrower gates: 11:57 aa851f7b2cc5 (1054 Han / 711 Latin / 38
+    lowercase) and 12:01 53d956989c20 (2814 Han / 1207 Latin / 58 lowercase).
+    The gate therefore accepts latin >= han/3 (>=25% of all Latin+Han
+    letters) with >=30 lowercase English words of 3+ letters.  WARHAMMER
+    (185 Han, 10 lowercase) and TECH remain below the han>=300 floor.
+    """
+    han = _han_count(prose)
+    if han < 300:
+        return False
+    latin = len(re.findall(r"[A-Za-z]", prose))
+    if latin * 3 < han:
+        return False
+    return len(_LOWER_EN_WORD.findall(prose)) >= 30
 
 
 def cot_leak_reason(text):
@@ -168,6 +269,8 @@ def cot_leak_reason(text):
             _leak, _lw, _sw = _latin_is_cotleak(prose)
             if _leak:
                 return "cot-leak"
+            if _language_mix(prose):
+                return "lang-mix"
     return None
 
 
@@ -197,30 +300,32 @@ def detect_bad_answer(text, final=False):
             _leak, _lw, _sw = _latin_is_cotleak(prose)
             if _leak:
                 return "cot-leak"
-    norm = _norm(prose)
-    n = len(norm)
-    if n >= 450 and han_n >= 350:
-        hd8 = _han_dup(prose, 8)
-        if hd8 >= (0.045 if final else 0.06):
-            return "repeat-final" if final else "repeat"
-    if n >= 450:
-        if _d8(prose[-480:]) >= 0.045:
-            return "repeat"
-        try:
-            if cn_body_guard.profile(prose[-640:], live=True):
+            if _language_mix(prose):
+                return "lang-mix"
+    # Repetition is evaluated on non-structural prose only (tables, list
+    # markers, headings and price/unit numbers are excluded). Clear repeats
+    # are rejected/salvaged; borderline density with intact structure is
+    # accepted without a full rewrite, as long as no strong signal exists.
+    rep = _repetition_metrics(prose)
+    rn = rep["n"]
+    if rn >= 400:
+        rhd8 = rep["hd8"]
+        rd8 = rep["d8"]
+        if not final:
+            extreme = (rep["strong"] or (rep["han"] >= 350 and rhd8 >= 0.11)
+                       or (rep["han"] < 200 and rd8 >= 0.11))
+            if extreme:
                 return "repeat"
-        except Exception:
-            pass
-    if final and n >= 400:
-        # For predominantly-Chinese prose, short repeated product names, URLs
-        # and technical terms inflate the all-token 8-gram score even when no
-        # Chinese clause is repeated.  Judge Chinese repetition by Han n-grams
-        # and keep the all-token check for non-Chinese output.
-        if han_n >= 200:
-            if _han_dup(prose, 8) >= 0.035:
+        else:
+            hard = (rep["strong"] or (rep["han"] >= 350 and rhd8 >= 0.075)
+                    or (rep["han"] < 200 and rd8 >= 0.075))
+            if hard:
                 return "repeat-final"
-        elif _d8(prose) >= 0.035:
-            return "repeat-final"
+            soft = ((rep["han"] >= 350 and rhd8 >= 0.035)
+                    or (rep["han"] < 200 and rd8 >= 0.035)
+                    or rep["taild8"] >= 0.05)
+            if soft:
+                return "repeat-borderline"
     if final:
         frag = _fragment_reason(prose)
         if frag:
@@ -526,7 +631,7 @@ def _repair_prompt(tok, base_ids, reason, attempt):
     if reason == "truncated":
         note = note.replace(
             "<|im_end|>\n",
-            "这次请控制篇幅在约1200字以内，保留每一年或每一项的完整段落，删去重复解释，确保结尾写完。\n<|im_end|>\n",
+            "上一次回答在结尾处被截断。这次请把内容组织得更紧凑：保留全部主要要点、依据和必要细节，删去重复、铺垫和次要例子，使各部分均衡展开并在本次输出上限内完整收尾；不要只写几句概括。\n<|im_end|>\n",
         )
     prefix = "<|im_start|>assistant\n<think></think>"
     return context + tok.encode(note + prefix, parse_special=True)
@@ -560,6 +665,18 @@ def guarded_run(service, request_id, base_ids, prompt, pass_max, pass_sampling, 
             _diag(event="history_sanitized", id=request_id, removed=removed,
                   chars=len(tok.decode(list(prompt))))
         sampling = clean_answer_sampling(pass_sampling, 0)
+        try:
+            import b2g_hardcut as _hc
+            _lg_tier, _ = _hc._task_tier(tok, prompt)
+            _lg_target = max(480, min(int(getattr(_hc, "TARGET_CHARS", 6000)), int(max(1, pass_max) * 0.85)))
+            if _lg_tier == "simple":
+                _lg_target = min(_lg_target, 3200)
+            else:
+                _lg_target = min(_lg_target, 4200)
+            prompt = _hc._budget_prompt(tok, prompt, [], _lg_target, 0, tier=_lg_tier)
+            _diag(event="guard-length-prompt", id=request_id, target_chars=_lg_target, tier=_lg_tier)
+        except Exception as _lg_exc:
+            _diag(event="guard-length-prompt-error", id=request_id, error=repr(_lg_exc)[:160])
         gen = engine.generate(prompt, pass_max, sampling, cancel)
     _diag(event="guard_start", id=request_id, phase=phase, p_max=pass_max)
     try:

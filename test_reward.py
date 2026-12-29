@@ -45,6 +45,7 @@ class ScoreTests(unittest.TestCase):
     def test_categories(self):
         self.assertEqual(R.category_for("empty"), "empty")
         self.assertIn("cot", R.category_for("cot-leak:..."))
+        self.assertEqual(R.category_for("lang-mix"), "cot-leak")
         self.assertEqual(R.category_for("repeat:foo"), "repeat")
         self.assertEqual(R.category_for("fragment-repeat:foo"), "fragment-repeat")
         self.assertEqual(R.category_for("reason-nothing"), "other")
@@ -130,7 +131,43 @@ class HardcutWiringTests(unittest.TestCase):
             self.assertEqual(out[-1], 7001)
             text = "".join(chr(c) for c in out[:-1])
             self.assertIn("<|im_start|>system", text)
-            self.assertTrue(("精炼但完整" in text) if style == "concise" else ("结构清楚" in text) if style == "checklist" else ("不要再试探" in text) if style == "direct" else ("更精炼、不重复" in text))
+            self.assertTrue(("条理清楚、重点突出的完整回答" in text) if style == "concise" else ("结构清楚" in text) if style == "checklist" else ("不要再试探" in text) if style == "direct" else ("更精炼、不重复" in text))
+
+    def test_first_answer_requests_full_length_but_simple_stays_bounded(self):
+        class Tok:
+            def encode(self, text, parse_special=False):
+                return [ord(c) for c in text]
+            def decode(self, ids):
+                return "".join(chr(c) for c in ids)
+
+        base_text = "prefix<|im_start|>assistant\n"
+        base = [ord(c) for c in base_text]
+        out = H._budget_prompt(Tok(), base, [7001], 3000, 0, tier="standard")
+        text = "".join(chr(c) for c in out[:-1])
+        self.assertIn("一般应展开到约 1950 至 3000 字", text)
+        self.assertIn("不要只给纲要、结论或两三句概述", text)
+        self.assertIn("不要为凑字拉长", text)
+        simple = H._budget_prompt(Tok(), base, [7001], 3000, 0, tier="simple")
+        simple_text = "".join(chr(c) for c in simple[:-1])
+        self.assertIn("一般应展开到约 1350 至 3000 字", simple_text)
+        self.assertIn("先直接回答，再分方面展开", simple_text)
+        retry = H._budget_prompt(Tok(), base, [7001], 3000, 1, "truncated", style="standard")
+        retry_text = "".join(chr(c) for c in retry[:-1])
+        self.assertIn("确保在约 3000 字内写完", retry_text)
+        self.assertNotIn("一般应展开到", retry_text)
+        repeat = H._budget_prompt(Tok(), base, [7001], 3000, 1, "repeat-final", style="standard")
+        repeat_text = "".join(chr(c) for c in repeat[:-1])
+        self.assertIn("保持完整充实的篇幅", repeat_text)
+        self.assertIn("不要大幅缩短", repeat_text)
+        self.assertNotIn("更精炼、不重复", repeat_text)
+        leak = H._budget_prompt(Tok(), base, [7001], 4200, 1, "cot-leak", style="standard")
+        leak_text = "".join(chr(c) for c in leak[:-1])
+        self.assertIn("直接从面向用户的最终回答写起", leak_text)
+        self.assertIn("不要因为避开草稿而大幅缩短内容", leak_text)
+        self.assertIn("不要夹杂思考、草稿或自我纠错", leak_text)
+        self.assertIn("不要大幅缩短", leak_text)
+        self.assertEqual(R.ARM_SPECS["focused"]["target_scale"], 1.0)
+        self.assertEqual(R.ARM_SPECS["concise"]["target_scale"], 0.92)
 
     def test_feedback_disabled_is_safe(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1,5 +1,5 @@
 """B2G: B2F plus a final-answer guard (leak/repetition/empty retry) and clean answer sampling."""
-import hashlib, os, sys
+import sys,hashlib,os
 from pathlib import Path
 
 # Paths are installation-specific and are supplied by the environment.
@@ -19,7 +19,7 @@ b2g_hardcut.install(b2g_guard)
 
 def build():
     data=SERVER.read_bytes()
-    if hashlib.sha256(data).hexdigest()!='808a1bb50dc780a0d8bf00cb9312a61bd0418f8cfc980f863b8bd08dc0f77b4e':
+    if hashlib.sha256(data).hexdigest()!='c6357ef3d91e3a8d1fb7375a4aa45ccb581e951e94d7294e0ad9cb5479e473c8':
         raise RuntimeError('Strata server.py changed. B2G must be revalidated against the installed server.')
     src=data.decode('utf-8-sig').replace('\r\n','\n')
     def edit(anchor,replacement):
@@ -31,7 +31,7 @@ def build():
         if b2d is not None:
             budget=b2d.cap
 '''+anchor)
-    anchor='        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,'
+    anchor='        parser = RawCompletionParser(thinking) if raw else self.parser_cls(\n'
     edit(anchor,'''        if b2d is not None:
             b2d.cap=budget
 '''+anchor)
@@ -53,7 +53,7 @@ def build():
             b2d.arm(request_id)
             b2d.cn_plain=cn_plain''')
     anchor='                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):\n                                    thought += 1\n'
-    edit(anchor,anchor+'''                                    if b2d is not None and parser.clean and not detok.pending() and b2d.feed(t, piece, thought, True):
+    edit(anchor,anchor+'''                                    if b2d is not None and parser.clean and not detok.pending() and b2d.feed(t, piece, thought, True, not emb and not force):
                                         wrap = True
                                         break
 ''')
@@ -128,7 +128,7 @@ def build():
         "                        if _b2g_guard is not None and not emb and not force and 'qwen4' in str(getattr(self, 'model_arch', '')).lower():\n"
         "                            gen = _b2g_guard.guarded_run(self, request_id, ids, prompt, pass_max, pass_sampling, cancel, gen)\n"
     ))
-    sf_anchor = '        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)\n'
+    sf_anchor = '        ids, closed = self._encode_prompt(messages, tools, kwargs)\n        encoded_ids = ids\n'
     edit(sf_anchor, '''        try:
             messages, _b2g_sf_mode = b2g_search_flow.apply(messages, tools)
         except Exception:
